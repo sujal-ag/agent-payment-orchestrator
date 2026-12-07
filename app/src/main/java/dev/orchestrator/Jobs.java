@@ -1,6 +1,8 @@
 package dev.orchestrator;
 
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Configuration;
@@ -14,12 +16,24 @@ import org.springframework.scheduling.annotation.Scheduled;
 class Jobs {
     private final Orchestrator orchestrator;
     private final OutboxDispatcher outbox;
+    private final Reconciliation reconciliation;
     private final Duration sweeperAge;
+    private final Duration realtimeInterval;
+    private final Duration realtimeWindow;
+    private final Duration realtimeSettle;
 
-    Jobs(Orchestrator orchestrator, OutboxDispatcher outbox, @Value("${app.sweeper.age}") Duration sweeperAge) {
+    Jobs(Orchestrator orchestrator, OutboxDispatcher outbox, Reconciliation reconciliation,
+            @Value("${app.sweeper.age}") Duration sweeperAge,
+            @Value("${app.reconciliation.realtime-interval}") Duration realtimeInterval,
+            @Value("${app.reconciliation.realtime-window}") Duration realtimeWindow,
+            @Value("${app.reconciliation.realtime-settle}") Duration realtimeSettle) {
         this.orchestrator = orchestrator;
         this.outbox = outbox;
+        this.reconciliation = reconciliation;
         this.sweeperAge = sweeperAge;
+        this.realtimeInterval = realtimeInterval;
+        this.realtimeWindow = realtimeWindow;
+        this.realtimeSettle = realtimeSettle;
     }
 
     @Scheduled(fixedDelayString = "${app.sweeper.interval}")
@@ -30,5 +44,16 @@ class Jobs {
     @Scheduled(fixedDelayString = "${app.outbox.interval}")
     void deliverWebhooks() {
         outbox.dispatchOnce();
+    }
+
+    @Scheduled(fixedDelayString = "${app.reconciliation.realtime-interval}")
+    void reconcileRecent() {
+        reconciliation.realtimeScheduled(realtimeInterval, realtimeWindow, realtimeSettle);
+    }
+
+    /** Hourly, for yesterday: the first instance to claim the day runs it, and a failed run is tried again. */
+    @Scheduled(cron = "${app.reconciliation.daily-cron}", zone = "UTC")
+    void reconcileYesterday() {
+        reconciliation.dailyScheduled(LocalDate.now(ZoneOffset.UTC).minusDays(1));
     }
 }

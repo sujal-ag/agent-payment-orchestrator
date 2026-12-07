@@ -75,6 +75,32 @@ class CardRail implements SettlementRail {
         }
     }
 
+    @Override
+    public Observation inspect(Attempt attempt) {
+        TxGuard.assertNoTransaction();
+        try {
+            Reply reply = http.get().uri("/charges?reference={ref}", attempt.id())
+                    .exchange((request, response) -> read(response.getStatusCode().value(), response.getBody()));
+            if (reply.status() == 404) {
+                return Observation.of(Observation.Kind.ABSENT);
+            }
+            if (reply.status() != 200) {
+                return Observation.of(Observation.Kind.UNREACHABLE);
+            }
+            var kind = "succeeded".equals(reply.body().path("status").asText())
+                    ? Observation.Kind.SUCCEEDED : Observation.Kind.FAILED;
+            return new Observation(kind, reply.body().path("amount_minor").asLong());
+        } catch (RuntimeException e) {
+            return Observation.of(Observation.Kind.UNREACHABLE);
+        }
+    }
+
+    /** The processor's settlement file for one UTC day. */
+    String settlementCsv(java.time.LocalDate day) {
+        TxGuard.assertNoTransaction();
+        return http.get().uri("/settlements/{day}.csv", day).retrieve().body(String.class);
+    }
+
     private Reply post(Attempt attempt) {
         return http.post().uri("/charges")
                 .header("Idempotency-Key", attempt.id().toString())

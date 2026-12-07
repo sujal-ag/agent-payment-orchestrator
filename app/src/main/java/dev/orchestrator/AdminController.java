@@ -23,11 +23,25 @@ class AdminController {
 
     private final JdbcClient db;
     private final OutboxDispatcher outbox;
+    private final Reconciliation reconciliation;
     private final SecureRandom random = new SecureRandom();
 
-    AdminController(JdbcClient db, OutboxDispatcher outbox) {
+    AdminController(JdbcClient db, OutboxDispatcher outbox, Reconciliation reconciliation) {
         this.db = db;
         this.outbox = outbox;
+        this.reconciliation = reconciliation;
+    }
+
+    /** Checks payments finished in the last {@code minutes} against the rails, now. */
+    @PostMapping("/reconciliation/realtime")
+    Reconciliation.Run reconcileRecent(@RequestParam(defaultValue = "15") long minutes) {
+        return reconciliation.realtime(java.time.Duration.ofMinutes(minutes), java.time.Duration.ZERO);
+    }
+
+    /** Reconciles one UTC day (default today) against the settlement file and the chain. */
+    @PostMapping("/reconciliation/daily")
+    Reconciliation.Run reconcileDay(@RequestParam(required = false) java.time.LocalDate date) {
+        return reconciliation.daily(date != null ? date : java.time.LocalDate.now(java.time.ZoneOffset.UTC));
     }
 
     private String secret() {

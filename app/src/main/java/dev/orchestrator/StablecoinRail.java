@@ -39,7 +39,8 @@ import org.web3j.utils.Numeric;
 @Component
 class StablecoinRail implements SettlementRail {
     private static final Logger log = LoggerFactory.getLogger(StablecoinRail.class);
-    private static final BigInteger UNITS_PER_CENT = BigInteger.valueOf(10_000); // 6 decimals, 2 for cents
+    private static final String TRANSFER_TOPIC = Hash.sha3String("Transfer(address,address,uint256)");
+    static final BigInteger UNITS_PER_CENT = BigInteger.valueOf(10_000); // 6 decimals, 2 for cents
     private static final BigInteger TRANSFER_GAS = BigInteger.valueOf(100_000);
     private static final BigInteger DEPLOY_GAS = BigInteger.valueOf(2_000_000);
     private static final BigInteger PRIORITY_FEE = BigInteger.valueOf(1_000_000_000);      // 1 gwei
@@ -135,6 +136,83 @@ class StablecoinRail implements SettlementRail {
             log.warn("Transfer lookup failed for attempt {}: {}", attempt.id(), e.toString());
         }
         return RailResult.unknown();
+    }
+
+    @Override
+    public Observation inspect(Attempt attempt) {
+        TxGuard.assertNoTransaction();
+        if (attempt.txHash() == null) {
+            return Observation.of(Observation.Kind.ABSENT);
+        }
+        try {
+            var found = web3.ethGetTransactionReceipt(attempt.txHash()).send().getTransactionReceipt();
+            if (found.isEmpty()) {
+                return Observation.of(Observation.Kind.ABSENT);
+            }
+            if (!found.get().isStatusOK()) {
+                return Observation.of(Observation.Kind.FAILED);
+            }
+            BigInteger units = found.get().getLogs().stream().filter(this::isOurTransfer)
+                    .map(log -> Numeric.toBigInt(log.getData())).reduce(BigInteger.ZERO, BigInteger::add);
+            return new Observation(Observation.Kind.SUCCEEDED, cents(units));
+        } catch (IOException | RuntimeException e) {
+            return Observation.of(Observation.Kind.UNREACHABLE);
+        }
+    }
+
+    record Transfer(String txHash, BigInteger units) {}
+
+    /** Every token transfer sent from the hot wallet in blocks stamped within [start, end). */
+    List<Transfer> transfersFrom(java.time.Instant start, java.time.Instant end) throws IOException {
+        TxGuard.assertNoTransaction();
+        long from = firstBlockAtOrAfter(start);
+        long to = firstBlockAtOrAfter(end) - 1;
+        var transfers = new java.util.ArrayList<Transfer>();
+        for (long chunk = from; chunk <= to; chunk += 5_000) {
+            var filter = new org.web3j.protocol.core.methods.request.EthFilter(
+                    new org.web3j.protocol.core.DefaultBlockParameterNumber(chunk),
+                    new org.web3j.protocol.core.DefaultBlockParameterNumber(Math.min(to, chunk + 4_999)), token());
+            filter.addSingleTopic(TRANSFER_TOPIC);
+            filter.addSingleTopic(padded(wallet.getAddress()));
+            for (var result : web3.ethGetLogs(filter).send().getLogs()) {
+                var log = (org.web3j.protocol.core.methods.response.Log) result.get();
+                transfers.add(new Transfer(log.getTransactionHash(), Numeric.toBigInt(log.getData())));
+            }
+        }
+        return transfers;
+    }
+
+    /** Binary search on block timestamps. Returns head + 1 if every block is older. */
+    private long firstBlockAtOrAfter(java.time.Instant time) throws IOException {
+        long low = 0;
+        long high = web3.ethBlockNumber().send().getBlockNumber().longValueExact() + 1;
+        while (low < high) {
+            long middle = (low + high) >>> 1;
+            long stamp = web3.ethGetBlockByNumber(new org.web3j.protocol.core.DefaultBlockParameterNumber(middle),
+                    false).send().getBlock().getTimestamp().longValueExact();
+            if (stamp < time.getEpochSecond()) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    private boolean isOurTransfer(org.web3j.protocol.core.methods.response.Log log) {
+        return log.getAddress().equalsIgnoreCase(token()) && log.getTopics().size() == 3
+                && log.getTopics().get(0).equalsIgnoreCase(TRANSFER_TOPIC)
+                && log.getTopics().get(1).equalsIgnoreCase(padded(wallet.getAddress()));
+    }
+
+    private static String padded(String address) {
+        return "0x" + "0".repeat(24) + Numeric.cleanHexPrefix(address).toLowerCase();
+    }
+
+    /** Token units to cents; -1 if the amount is not a whole number of cents. */
+    static long cents(BigInteger units) {
+        var parts = units.divideAndRemainder(UNITS_PER_CENT);
+        return parts[1].signum() == 0 ? parts[0].longValueExact() : -1;
     }
 
     /** Null while there is no receipt with enough confirmations. */
