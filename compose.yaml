@@ -1,0 +1,31 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "payments"]
+      interval: 2s
+      retries: 20
+
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:stable
+    entrypoint: ["anvil", "--host", "0.0.0.0"]
+
+  mock-processor:
+    build:
+      context: .
+      args: { MODULE: mock-processor }
+
+  app:
+    build:
+      context: .
+      args: { MODULE: app }
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/payments
+      ADMIN_ENABLED: "true"   # local development only
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
