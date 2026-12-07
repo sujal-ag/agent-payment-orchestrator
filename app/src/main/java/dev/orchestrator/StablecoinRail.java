@@ -42,6 +42,8 @@ class StablecoinRail implements SettlementRail {
     private static final BigInteger UNITS_PER_CENT = BigInteger.valueOf(10_000); // 6 decimals, 2 for cents
     private static final BigInteger TRANSFER_GAS = BigInteger.valueOf(100_000);
     private static final BigInteger DEPLOY_GAS = BigInteger.valueOf(2_000_000);
+    private static final BigInteger PRIORITY_FEE = BigInteger.valueOf(1_000_000_000);      // 1 gwei
+    private static final BigInteger MAX_GAS_PRICE = BigInteger.valueOf(200_000_000_000L);  // 200 gwei
 
     private final JdbcClient db;
     private final Web3j web3;
@@ -81,7 +83,7 @@ class StablecoinRail implements SettlementRail {
     public Supplier<Prepared> prepare(Attempt attempt) {
         TxGuard.assertNoTransaction();
         String contract = token();
-        BigInteger gasPrice = rpc(() -> web3.ethGasPrice().send().getGasPrice()).multiply(BigInteger.TWO);
+        BigInteger gasPrice = gasPrice();
         String merchant = db.sql("SELECT wallet_address FROM merchants WHERE id = ?")
                 .param(attempt.merchantId()).query(String.class).single();
         String data = FunctionEncoder.encode(new Function("transfer",
@@ -175,7 +177,12 @@ class StablecoinRail implements SettlementRail {
      * Deploys the test token on first use (local chain only) and seeds the nonce counter. The token is the
      * wallet's transaction number 0, so its address is predictable and a restart finds it again.
      */
-    private synchronized String token() {
+    private String token() {
+        String known = token;
+        return known != null ? known : setUp();
+    }
+
+    private synchronized String setUp() {
         if (token != null) {
             return token;
         }
@@ -198,8 +205,7 @@ class StablecoinRail implements SettlementRail {
         try {
             String bytecode = new ClassPathResource("contracts/TestUSD.bin")
                     .getContentAsString(java.nio.charset.StandardCharsets.UTF_8).trim();
-            BigInteger gasPrice = web3.ethGasPrice().send().getGasPrice().multiply(BigInteger.TWO);
-            broadcast(sign(RawTransaction.createContractTransaction(BigInteger.ZERO, gasPrice, DEPLOY_GAS,
+            broadcast(sign(RawTransaction.createContractTransaction(BigInteger.ZERO, gasPrice(), DEPLOY_GAS,
                     BigInteger.ZERO, bytecode)));
             for (int i = 0; i < 100 && code(address).equals("0x"); i++) {
                 Thread.sleep(100);
@@ -212,6 +218,21 @@ class StablecoinRail implements SettlementRail {
         if (code(address).equals("0x")) {
             throw new IllegalStateException("Token was not deployed at " + address);
         }
+    }
+
+    /**
+     * Twice the current base fee plus a fixed tip. Not eth_gasPrice: that suggestion includes the tips we paid
+     * ourselves, so scaling it up compounds until the wallet cannot afford a transaction, which then blocks
+     * every later nonce. Above the cap nothing is signed and the attempt stays PENDING.
+     */
+    private BigInteger gasPrice() {
+        BigInteger baseFee = rpc(() -> web3.ethGetBlockByNumber(DefaultBlockParameterName.LATEST, false)
+                .send().getBlock().getBaseFeePerGas());
+        BigInteger price = baseFee.multiply(BigInteger.TWO).add(PRIORITY_FEE);
+        if (price.compareTo(MAX_GAS_PRICE) > 0) {
+            throw new IllegalStateException("Gas price " + price + " wei is above the cap");
+        }
+        return price;
     }
 
     private String code(String address) {
