@@ -28,7 +28,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"app.sweeper.enabled=false", "app.card.url=http://localhost:1"})
+        properties = {"app.jobs.enabled=false", "app.card.url=http://localhost:1"})
 @Import(PaymentTest.Containers.class)
 class PaymentTest {
 

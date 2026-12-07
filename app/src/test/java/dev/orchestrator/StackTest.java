@@ -37,7 +37,9 @@ import org.testcontainers.containers.wait.strategy.Wait;
 
 /** The real stack: Postgres and Anvil in containers, the mock processor as its own process. */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"app.sweeper.enabled=false", "app.card.timeout=1s"})
+        properties = {"app.jobs.enabled=false", "app.card.timeout=1s", "app.outbox.backoff-base=50ms",
+                "app.outbox.backoff-max=400ms", "app.outbox.max-attempts=5", "app.outbox.timeout=1s",
+                "app.outbox.lease=2s"})
 abstract class StackTest {
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
     static final GenericContainer<?> ANVIL = new GenericContainer<>("ghcr.io/foundry-rs/foundry:stable")
