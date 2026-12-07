@@ -28,6 +28,12 @@ public class PaymentService {
      */
     @Transactional
     public Created create(UUID agentId, UUID merchantId, long amountMinor, String idempotencyKey) {
+        return create(agentId, merchantId, amountMinor, idempotencyKey, null);
+    }
+
+    @Transactional
+    public Created create(UUID agentId, UUID merchantId, long amountMinor, String idempotencyKey,
+            RailName preferred) {
         if (amountMinor <= 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_AMOUNT", "amount_minor must be positive");
         }
@@ -35,7 +41,7 @@ public class PaymentService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY",
                     "An idempotency key of 1-200 characters is required");
         }
-        String requestHash = Hashing.sha256(merchantId + "|" + amountMinor + "|USD");
+        String requestHash = Hashing.sha256(merchantId + "|" + amountMinor + "|USD" + (preferred == null ? "" : "|" + preferred));
 
         var existing = findByKey(agentId, idempotencyKey, requestHash);
         if (existing.isPresent()) {
@@ -48,10 +54,12 @@ public class PaymentService {
         UUID id = UUID.randomUUID();
         // A concurrent request with the same key blocks here until the first one commits.
         int inserted = db.sql("""
-                INSERT INTO payments (id, agent_id, merchant_id, amount_minor, idempotency_key, request_hash, status)
-                VALUES (?, ?, ?, ?, ?, ?, 'RESERVED')
+                INSERT INTO payments (id, agent_id, merchant_id, amount_minor, idempotency_key, request_hash, status,
+                                      preferred_rail)
+                VALUES (?, ?, ?, ?, ?, ?, 'RESERVED', ?)
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING""")
-                .params(id, agentId, merchantId, amountMinor, idempotencyKey, requestHash)
+                .params(id, agentId, merchantId, amountMinor, idempotencyKey, requestHash,
+                        preferred == null ? null : preferred.name())
                 .update();
         if (inserted == 0) {
             return new Created(findByKey(agentId, idempotencyKey, requestHash).orElseThrow(), true);
@@ -74,10 +82,25 @@ public class PaymentService {
     }
 
     /** Another agent's payment is reported as not found. */
-    public Payment get(UUID agentId, UUID paymentId) {
-        return db.sql(SELECT_PAYMENT + "WHERE id = ? AND agent_id = ?")
+    public PaymentView get(UUID agentId, UUID paymentId) {
+        var payment = db.sql(SELECT_PAYMENT + "WHERE id = ? AND agent_id = ?")
                 .params(paymentId, agentId).query(Payment.class).optional()
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND", "No such payment"));
+        var attempts = db.sql("""
+                SELECT attempt_no, rail, status, failure_code, rail_reference AS reference
+                FROM payment_attempts WHERE payment_id = ? ORDER BY attempt_no""")
+                .param(paymentId).query(PaymentView.AttemptSummary.class).list();
+        RailName rail = attempts.isEmpty() ? null : attempts.getLast().rail();
+        return new PaymentView(payment.id(), payment.merchantId(), payment.amountMinor(), payment.currency(),
+                payment.status(), rail, attempts);
+    }
+
+    public Budget budget(UUID agentId) {
+        return db.sql("""
+                SELECT budget_limit_minor AS limit_minor, spent_minor, reserved_minor,
+                       budget_limit_minor - spent_minor - reserved_minor AS available_minor
+                FROM agents WHERE id = ?""")
+                .param(agentId).query(Budget.class).single();
     }
 
     private boolean exists(UUID merchantId) {
