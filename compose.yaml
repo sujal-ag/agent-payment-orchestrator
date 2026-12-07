@@ -13,11 +13,18 @@ services:
   anvil:
     image: ghcr.io/foundry-rs/foundry:stable
     entrypoint: ["anvil", "--host", "0.0.0.0"]
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://localhost:8545"]
+      interval: 2s
+      retries: 20
 
   mock-processor:
     build:
       context: .
       args: { MODULE: mock-processor }
+    environment:
+      WEBHOOK_URL: http://app:8080/webhooks/card
+    ports: ["127.0.0.1:8081:8081"]   # fault injection: POST /admin/faults
 
   app:
     build:
@@ -26,6 +33,10 @@ services:
     environment:
       DB_URL: jdbc:postgresql://postgres:5432/payments
       ADMIN_ENABLED: "true"   # local development only
+      CARD_URL: http://mock-processor:8081
+      RPC_URL: http://anvil:8545
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       postgres: { condition: service_healthy }
+      anvil: { condition: service_healthy }
+      mock-processor: { condition: service_started }
