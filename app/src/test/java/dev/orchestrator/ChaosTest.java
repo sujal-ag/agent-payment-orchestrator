@@ -23,14 +23,24 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.TestPropertySource;
 
-/** Flaky processor, duplicate retries and simulated crashes, with the sweeper running alongside. */
+/**
+ * Flaky processor, duplicate retries, simulated crashes and flaky merchant webhook receivers, with the sweeper
+ * and the outbox dispatcher running alongside. At the end: every invariant, both reconciliation jobs, and a
+ * results file.
+ */
 @Tag("chaos")
+@TestPropertySource(properties = {"app.outbox.max-attempts=20", "app.outbox.backoff-max=2s"})
 class ChaosTest extends StackTest {
     private static final int AGENTS = 20;
     private static final int PAYMENTS = 1000;
     private static final int CONCURRENCY = 32;
     private static final double CRASH_RATE = 0.03;
+
+    @Autowired OutboxDispatcher outbox;
+    @Autowired Reconciliation reconciliation;
 
     private record Request(Agent agent, UUID merchant, long amount, String key, String rail) {}
 
@@ -53,9 +63,17 @@ class ChaosTest extends StackTest {
         }
         var wallets = new ArrayList<String>();
         var merchants = new ArrayList<UUID>();
+        var receivers = new ArrayList<MerchantReceiver>();
         for (int i = 0; i < 10; i++) {
+            var receiver = new MerchantReceiver("whsec_chaos_" + i);
+            receiver.up = false;        // every receiver starts with an outage...
+            receiver.failRate = 0.2;    // ...and stays flaky afterwards
+            receivers.add(receiver);
             wallets.add(newWallet());
-            merchants.add(merchant(wallets.get(i)));
+            UUID id = UUID.randomUUID();
+            db.sql("INSERT INTO merchants (id, name, wallet_address, webhook_url, webhook_secret) VALUES (?, 'm', ?, ?, ?)")
+                    .params(id, wallets.get(i), receiver.url(), receiver.secret).update();
+            merchants.add(id);
         }
 
         var requests = new ArrayList<Request>();
@@ -88,6 +106,20 @@ class ChaosTest extends StackTest {
                 sleep(500);
             }
         });
+        var dispatcher = Thread.ofVirtual().start(() -> {
+            while (running.get()) {
+                try {
+                    outbox.dispatchOnce();
+                } catch (RuntimeException e) {
+                    // a simulated crash; the lease runs out and the event goes again
+                }
+                sleep(100);
+            }
+        });
+        Thread.ofVirtual().start(() -> {
+            sleep(10_000);
+            receivers.forEach(r -> r.up = true);
+        });
 
         var latencies = Collections.synchronizedList(new ArrayList<Long>());
         var statuses = Collections.synchronizedList(new ArrayList<Integer>());
@@ -103,14 +135,24 @@ class ChaosTest extends StackTest {
 
         running.set(false);
         sweeper.join();
+        dispatcher.join();
         crash.set(point -> {});
         faults(Map.of());
+        receivers.forEach(r -> r.up = true);
         long open = Long.MAX_VALUE;
         for (int i = 0; i < 200 && open > 0; i++) {
             orchestrator.sweep(Duration.ZERO);
             sleep(200);
             open = count("SELECT count(*) FROM payments WHERE status IN ('RESERVED', 'PROCESSING')");
         }
+        // Receivers stay flaky while the outbox drains: delivery has to get through anyway.
+        long pending = Long.MAX_VALUE;
+        for (int i = 0; i < 600 && pending > 0; i++) {
+            outbox.dispatchOnce();
+            sleep(100);
+            pending = count("SELECT count(*) FROM outbox_events WHERE status = 'PENDING'");
+        }
+        receivers.forEach(MerchantReceiver::close);
 
         // Every request got an expected answer, and nothing is left open.
         assertThat(statuses).hasSize(requests.size()).allMatch(s -> s == 200 || s == 201 || s == 422);
@@ -128,7 +170,7 @@ class ChaosTest extends StackTest {
         for (var attempt : attempts) {
             boolean onRail = attempt.rail() == RailName.CARD
                     ? charged.contains(attempt.id().toString())
-                    : attempt.txHash() != null && stablecoin.lookup(attempt).status() == RailResult.Status.SUCCEEDED;
+                    : stablecoin.inspect(attempt).kind() == SettlementRail.Observation.Kind.SUCCEEDED;
             assertThat(onRail).as("rail agrees with attempt %s", attempt)
                     .isEqualTo(attempt.status().equals("SUCCEEDED"));
             if (onRail) {
@@ -146,6 +188,27 @@ class ChaosTest extends StackTest {
         assertThat(wallets.stream().mapToLong(this::tokenCents).sum()).isEqualTo(stablecoinTotal);
         assertThat(count("SELECT count(*) FROM payments p WHERE status = 'SUCCEEDED'")).isEqualTo(moved.size());
         invariants();
+
+        // Every final payment produced one event, and each reached its merchant with a valid signature.
+        assertThat(pending).isZero();
+        assertThat(count("SELECT count(*) FROM outbox_events WHERE status = 'DEAD'")).isZero();
+        long finished = count("SELECT count(*) FROM payments WHERE status IN ('SUCCEEDED', 'FAILED')");
+        assertThat(count("SELECT count(*) FROM outbox_events")).isEqualTo(finished);
+        assertThat(count("SELECT count(DISTINCT (payload_json -> 'data' ->> 'payment_id')) FROM outbox_events"))
+                .isEqualTo(finished);
+        var delivered = db.sql("SELECT id::text FROM outbox_events").query(String.class).set();
+        var received = new java.util.HashSet<String>();
+        receivers.forEach(r -> received.addAll(r.events.keySet()));
+        assertThat(received).isEqualTo(delivered);
+        assertThat(receivers.stream().mapToInt(r -> r.badSignatures.get()).sum()).isZero();
+        int deliveries = receivers.stream().mapToInt(r -> r.deliveries.get()).sum();
+        int refused = receivers.stream().mapToInt(r -> r.refused.get()).sum();
+
+        // Both reconciliation jobs agree with everything checked above.
+        var realtime = reconciliation.realtime(Duration.ofHours(2), Duration.ZERO);
+        var daily = reconciliation.daily(LocalDate.now(java.time.ZoneOffset.UTC));
+        assertThat(realtime.findings()).isEmpty();
+        assertThat(daily.findings()).isEmpty();
 
         Collections.sort(latencies);
         var os = ManagementFactory.getOperatingSystemMXBean();
@@ -168,14 +231,20 @@ class ChaosTest extends StackTest {
                 | Simulated crashes | %d |
                 | Double charges | %d |
                 | Latency p50 / p95 / p99 | %d / %d / %d ms |
-                | Reconciliation findings | not measured (reconciliation is Phase 2) |
+                | Merchant webhook events, all delivered | %d |
+                | Deliveries refused by receivers, then retried | %d |
+                | Duplicate deliveries (receivers dedupe) | %d |
+                | Dead webhook events | %d |
+                | Reconciliation findings, real-time (attempts checked against the rail) | %d (%d attempts) |
+                | Reconciliation findings, daily (settlement file and chain transfers) | %d |
 
-                **Load:** %d concurrent clients, %d agents. Processor faults: 5%% decline, 15%% definite 503,
-                10%% ambiguous 500, 2%% timeout, 5%% lost response, 20%% duplicate and 20%% missing webhooks.
+                **Load:** %d concurrent clients, %d agents, 10 merchants. Processor faults: 5%% decline, 15%%
+                definite 503, 10%% ambiguous 500, 2%% timeout, 5%% lost response, 20%% duplicate and 20%% missing
+                webhooks. Merchant receivers: down for the first 10 s, then refusing 20%% of deliveries.
 
-                **Limits:** crashes are exceptions thrown in-process around the rail call (%.0f%% at each of two
-                points), not killed processes. The local chain itself was not fault-injected. Latency includes
-                the injected delays.
+                **Limits:** crashes are exceptions thrown in-process (%.0f%% at each of three points: before a rail
+                call, after it, and after a webhook delivery), not killed processes. The local chain itself was not
+                fault-injected. Latency includes the injected delays.
 
                 **Machine:** %s %s, %d logical CPUs, %d GiB RAM, Java %s. App, Postgres, Anvil, mock processor
                 and load generator all on this machine.
@@ -186,6 +255,10 @@ class ChaosTest extends StackTest {
                 count("SELECT count(*) FROM payment_attempts WHERE attempt_no = 2"),
                 count("SELECT count(DISTINCT attempt_id) FROM chaos_unknown"), crashes.get(), doubleCharges,
                 percentile(latencies, 50), percentile(latencies, 95), percentile(latencies, 99),
+                delivered.size(), refused, deliveries - delivered.size(),
+                count("SELECT count(*) FROM outbox_events WHERE status = 'DEAD'"),
+                realtime.findings().size(), count("SELECT count(*) FROM payment_attempts WHERE status IN ('SUCCEEDED', 'FAILED_DEFINITE')"),
+                daily.findings().size(),
                 CONCURRENCY, AGENTS, CRASH_RATE * 100, System.getProperty("os.name"),
                 System.getProperty("os.version"), os.getAvailableProcessors(), memory,
                 System.getProperty("java.version"));
