@@ -17,10 +17,12 @@ public class SettlementService {
 
     private final JdbcClient db;
     private final ObjectMapper json;
+    private final PaymentMetrics metrics;
 
-    SettlementService(JdbcClient db, ObjectMapper json) {
+    SettlementService(JdbcClient db, ObjectMapper json, PaymentMetrics metrics) {
         this.db = db;
         this.json = json;
+        this.metrics = metrics;
     }
 
     @Transactional
@@ -41,6 +43,7 @@ public class SettlementService {
         entry(txn, paymentId, clearing, "DEBIT", closed.amountMinor());
         entry(txn, paymentId, "merchant_payable:" + closed.merchantId(), "CREDIT", closed.amountMinor());
         event("payment.succeeded", paymentId, closed, rail);
+        metrics.finalized("SUCCEEDED", rail);
         return true;
     }
 
@@ -55,6 +58,7 @@ public class SettlementService {
         String rail = db.sql("SELECT rail FROM payment_attempts WHERE payment_id = ? ORDER BY attempt_no DESC LIMIT 1")
                 .param(paymentId).query(String.class).optional().orElse(null);
         event("payment.failed", paymentId, closed, rail);
+        metrics.finalized("FAILED", rail);
         return true;
     }
 

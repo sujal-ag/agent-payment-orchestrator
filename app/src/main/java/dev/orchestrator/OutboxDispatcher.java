@@ -32,6 +32,7 @@ public class OutboxDispatcher {
 
     private final JdbcClient db;
     private final CrashPoints crash;
+    private final PaymentMetrics metrics;
     private final int maxAttempts;
     private final Duration backoffBase;
     private final Duration backoffMax;
@@ -39,7 +40,7 @@ public class OutboxDispatcher {
     private final Duration timeout;
     private final HttpClient http;
 
-    OutboxDispatcher(JdbcClient db, CrashPoints crash,
+    OutboxDispatcher(JdbcClient db, CrashPoints crash, PaymentMetrics metrics,
             @Value("${app.outbox.max-attempts}") int maxAttempts,
             @Value("${app.outbox.backoff-base}") Duration backoffBase,
             @Value("${app.outbox.backoff-max}") Duration backoffMax,
@@ -47,6 +48,7 @@ public class OutboxDispatcher {
             @Value("${app.outbox.timeout}") Duration timeout) {
         this.db = db;
         this.crash = crash;
+        this.metrics = metrics;
         this.maxAttempts = maxAttempts;
         this.backoffBase = backoffBase;
         this.backoffMax = backoffMax;
@@ -92,6 +94,7 @@ public class OutboxDispatcher {
                     .build();
             int status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
             crash.at("after-deliver");
+            metrics.webhookDelivery(status / 100 == 2);
             if (status / 100 == 2) {
                 db.sql("""
                         UPDATE outbox_events SET status = 'DELIVERED', attempts = attempts + 1, delivered_at = now(),
@@ -101,6 +104,7 @@ public class OutboxDispatcher {
             }
             error = "HTTP " + status;
         } catch (IOException | IllegalArgumentException | NullPointerException e) {
+            metrics.webhookDelivery(false);
             error = e.toString(); // unreachable receiver, or a merchant whose URL was removed or is invalid
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

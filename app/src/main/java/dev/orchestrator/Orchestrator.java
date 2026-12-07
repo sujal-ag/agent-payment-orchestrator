@@ -17,8 +17,11 @@ public class Orchestrator {
     private final AttemptStore store;
     private final List<SettlementRail> rails;
     private final CrashPoints crash;
+    private final PaymentMetrics metrics;
 
-    Orchestrator(PaymentService payments, AttemptStore store, List<SettlementRail> rails, CrashPoints crash) {
+    Orchestrator(PaymentService payments, AttemptStore store, List<SettlementRail> rails, CrashPoints crash,
+            PaymentMetrics metrics) {
+        this.metrics = metrics;
         this.payments = payments;
         this.store = store;
         this.rails = rails;
@@ -27,6 +30,22 @@ public class Orchestrator {
 
     /** Entry point for REST and MCP. A replayed key returns the existing payment and never re-executes. */
     public PaymentService.Created pay(UUID agentId, UUID merchantId, long amountMinor, String key, RailName preferred) {
+        var sample = metrics.start();
+        String outcome = "error";
+        try {
+            var result = execute(agentId, merchantId, amountMinor, key, preferred);
+            outcome = result.replayed() ? "replayed" : result.payment().status().toLowerCase();
+            return result;
+        } catch (ApiException e) {
+            outcome = "rejected";
+            throw e;
+        } finally {
+            metrics.paymentLatency(sample, outcome);
+        }
+    }
+
+    private PaymentService.Created execute(UUID agentId, UUID merchantId, long amountMinor, String key,
+            RailName preferred) {
         var created = payments.create(agentId, merchantId, amountMinor, key, preferred);
         if (created.replayed()) {
             return created;

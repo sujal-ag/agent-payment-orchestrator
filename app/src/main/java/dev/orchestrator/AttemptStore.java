@@ -15,15 +15,17 @@ import org.springframework.transaction.annotation.Transactional;
 class AttemptStore {
     private static final Set<String> RETRYABLE = Set.of("PROCESSOR_UNAVAILABLE", "INSUFFICIENT_LIQUIDITY");
 
-    private record Closed(UUID paymentId, RailName rail, int attemptNo) {}
+    private record Closed(UUID paymentId, RailName rail, int attemptNo, Long unknownMs) {}
     private record PaymentRail(UUID merchantId, RailName preferredRail) {}
 
     private final JdbcClient db;
     private final SettlementService settlement;
+    private final PaymentMetrics metrics;
 
-    AttemptStore(JdbcClient db, SettlementService settlement) {
+    AttemptStore(JdbcClient db, SettlementService settlement, PaymentMetrics metrics) {
         this.db = db;
         this.settlement = settlement;
+        this.metrics = metrics;
     }
 
     Attempt find(UUID attemptId) {
@@ -76,7 +78,7 @@ class AttemptStore {
     public Optional<UUID> record(UUID attemptId, RailResult result, List<SettlementRail> rails) {
         if (result.status() == RailResult.Status.UNKNOWN) {
             db.sql("""
-                    UPDATE payment_attempts SET status = 'UNKNOWN', updated_at = now()
+                    UPDATE payment_attempts SET status = 'UNKNOWN', unknown_at = now(), updated_at = now()
                     WHERE id = ? AND status = 'SUBMITTED'""").param(attemptId).update();
             return Optional.empty();
         }
@@ -84,13 +86,17 @@ class AttemptStore {
                 UPDATE payment_attempts
                 SET status = ?, failure_code = ?, rail_reference = coalesce(?, rail_reference), updated_at = now()
                 WHERE id = ? AND status IN ('SUBMITTED', 'UNKNOWN')
-                RETURNING payment_id, rail, attempt_no""")
+                RETURNING payment_id, rail, attempt_no,
+                          (extract(epoch FROM now() - unknown_at) * 1000)::bigint AS unknown_ms""")
                 .params(result.status().name(), result.failureCode(), result.reference(), attemptId)
                 .query(Closed.class).optional();
         if (closed.isEmpty()) {
             return Optional.empty(); // already resolved by someone else
         }
         var attempt = closed.get();
+        if (attempt.unknownMs() != null) {
+            metrics.unknownResolved(attempt.unknownMs());
+        }
         if (result.status() == RailResult.Status.SUCCEEDED) {
             settlement.succeed(attempt.paymentId(), attempt.rail().name());
             return Optional.empty();
@@ -101,6 +107,7 @@ class AttemptStore {
             var other = rails.stream()
                     .filter(r -> r.name() != attempt.rail() && r.supports(merchant)).findFirst();
             if (other.isPresent()) {
+                metrics.failover(attempt.rail(), other.get().name());
                 return Optional.of(insert(attempt.paymentId(), other.get().name(), 2));
             }
         }
