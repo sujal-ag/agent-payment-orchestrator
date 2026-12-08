@@ -1,5 +1,6 @@
 package dev.orchestrator;
 
+import dev.orchestrator.webhook.OutboxDispatcher;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
